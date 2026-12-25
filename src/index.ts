@@ -1016,8 +1016,9 @@ Set up task dependencies:
   pi.registerTool({
     name: "TaskOutput",
     label: "TaskOutput",
+    // Claude Code's "- Takes a task_id parameter identifying the task" line is left out:
+    // Devin fails every request that contains it (#80). The schema describes task_id.
     description: `- Retrieves output from a running or completed task (background shell, agent, or remote session)
-- Takes a task_id parameter identifying the task
 - Returns the task output along with status information
 - Use block=true (default) to wait for task completion
 - Use block=false for non-blocking check of current status
