@@ -120,6 +120,12 @@ export function mockSessionCtx(sessionId: string, opts?: { persisted?: boolean; 
   };
 }
 
+/** How the mock answers `subagents:rpc:workflow_stop`: a reply envelope, or no answer. */
+export type WorkflowStopReply =
+  | { success: true; data?: { settled: boolean } }
+  | { success: false; error: string }
+  | "silent";
+
 /**
  * Simulates the @tintinweb/pi-subagents extension: answers the ping, spawn, stop and
  * consume RPCs, emits ready, and settles agents the way the real extension does.
@@ -129,21 +135,35 @@ export function mockSessionCtx(sessionId: string, opts?: { persisted?: boolean; 
  * completion notification is *held* briefly (200 ms upstream, `NUDGE_HOLD_MS`) and
  * sent only if nothing marked the result consumed while it waited. A held nudge
  * lands in `notified`; each entry there costs the parent an extra model turn.
+ *
+ * By default the ping reply lists no features and `workflow_stop` goes unanswered, as
+ * with a pi-subagents from before workflow stops existed.
  */
 export function installSubagentsMock(
   pi: { events: MockEventBus },
-  opts?: { spawnError?: string; version?: number; withoutConsume?: boolean },
+  opts?: {
+    spawnError?: string;
+    version?: number;
+    withoutConsume?: boolean;
+    features?: string[];
+    workflowStop?: WorkflowStopReply;
+  },
 ) {
   let idCounter = 0;
   const spawned: Array<{ id: string; type: string; prompt: string; options: any }> = [];
   const stopped: string[] = [];
   const consumed: string[] = [];
   const notified: string[] = [];
+  const workflowStops: string[] = [];
+  let workflowStopReply: WorkflowStopReply = opts?.workflowStop ?? "silent";
 
   // Respond to ping — reply on scoped channel
   const unsubPing = pi.events.on("subagents:rpc:ping", (data: unknown) => {
     const { requestId } = data as { requestId: string };
-    pi.events.emit(`subagents:rpc:ping:reply:${requestId}`, { success: true, data: { version: opts?.version ?? 2 } });
+    pi.events.emit(`subagents:rpc:ping:reply:${requestId}`, {
+      success: true,
+      data: { version: opts?.version ?? 2, ...(opts?.features && { features: opts.features }) },
+    });
   });
 
   // Respond to spawn — reply on scoped channel
@@ -185,6 +205,15 @@ export function installSubagentsMock(
     }
   });
 
+  // Respond to workflow_stop — reply on scoped channel. Every request is recorded, answered or not.
+  const unsubWorkflowStop = pi.events.on("subagents:rpc:workflow_stop", (data: unknown) => {
+    const { requestId, workflowId } = data as { requestId: string; workflowId: string };
+    workflowStops.push(workflowId);
+    if (workflowStopReply !== "silent") {
+      pi.events.emit(`subagents:rpc:workflow_stop:reply:${requestId}`, workflowStopReply);
+    }
+  });
+
   // Broadcast readiness
   pi.events.emit("subagents:ready", {});
 
@@ -201,12 +230,16 @@ export function installSubagentsMock(
     stopped,
     consumed,
     notified,
+    /** Workflow IDs received on `subagents:rpc:workflow_stop`, in order. */
+    workflowStops,
+    /** Change how later workflow stops are answered. */
+    setWorkflowStop(reply: WorkflowStopReply) { workflowStopReply = reply; },
     /** Agent finished successfully. */
     complete(agentId: string, result?: string) { settle("subagents:completed", agentId, { result }); },
     /** Agent failed (or was stopped, with `status: "stopped"`). */
     fail(agentId: string, error: string, status = "error") { settle("subagents:failed", agentId, { error, status }); },
     /** Wait past the notification hold, so `notified` is final. */
     afterNudgeHold() { return new Promise<void>(resolve => setTimeout(resolve, NUDGE_HOLD_MS * 2)); },
-    unsub() { unsubPing(); unsubSpawn(); unsubStop(); unsubConsume(); },
+    unsub() { unsubPing(); unsubSpawn(); unsubStop(); unsubConsume(); unsubWorkflowStop(); },
   };
 }

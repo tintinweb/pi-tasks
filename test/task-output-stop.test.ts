@@ -11,9 +11,10 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import initExtension from "../src/index.js";
-import { flush, installSubagentsMock, mockPi } from "./helpers/mock-pi.js";
+import { ProcessTracker } from "../src/process-tracker.js";
+import { flush, installSubagentsMock, mockPi, type WorkflowStopReply } from "./helpers/mock-pi.js";
 
 beforeEach(() => { process.env.PI_TASKS = "off"; });
 afterEach(() => { delete process.env.PI_TASKS; });
@@ -245,5 +246,139 @@ describe("TaskStop", () => {
     await expect(mock.executeTool("TaskStop", { task_id: "1" }))
       .rejects.toThrow("No running background process for task 1");
     expect(rpc.stopped).toEqual([]);
+  });
+});
+
+describe("TaskStop — workflow runs", () => {
+  const WORKFLOW_ID = "wf_abc123def456";
+  const STOPPED = `Workflow ${WORKFLOW_ID} stopped`;
+  const UNCONFIRMED =
+    `Workflow ${WORKFLOW_ID} stop requested — not confirmed; some of its agents may still be running. ` +
+    "Call TaskStop again to wait for them; if it finds nothing running, they have ended.";
+  const NOT_RUNNING = `No running background process for task ${WORKFLOW_ID}`;
+
+  let mock: ReturnType<typeof mockPi>;
+  let rpc: ReturnType<typeof installSubagentsMock> | undefined;
+
+  beforeEach(() => { mock = mockPi(); });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    rpc?.unsub();
+    rpc = undefined;
+  });
+
+  /** Load the extension next to a pi-subagents that can stop workflows. */
+  function loadWithWorkflowStop(workflowStop: WorkflowStopReply) {
+    const installed = installSubagentsMock(mock.pi, { features: ["workflow-stop"], workflowStop });
+    rpc = installed;
+    initExtension(mock.pi as any);
+    return installed;
+  }
+
+  it("stops a workflow run by its ID", async () => {
+    const { workflowStops } = loadWithWorkflowStop({ success: true, data: { settled: true } });
+    const res = await mock.executeTool("TaskStop", { task_id: WORKFLOW_ID });
+
+    expect(res.content[0].text).toBe(STOPPED);
+    expect(workflowStops).toEqual([WORKFLOW_ID]);
+  });
+
+  it("says a workflow stop is not confirmed when agents are still settling", async () => {
+    loadWithWorkflowStop({ success: true, data: { settled: false } });
+    const res = await mock.executeTool("TaskStop", { task_id: WORKFLOW_ID });
+
+    expect(res.content[0].text).toBe(UNCONFIRMED);
+  });
+
+  it("says a workflow stop is not confirmed when the call times out", async () => {
+    loadWithWorkflowStop("silent");
+
+    vi.useFakeTimers();
+    const pending = mock.executeTool("TaskStop", { task_id: WORKFLOW_ID });
+    // Attached before the timers move, so an early rejection is never unhandled.
+    const settled = expect(pending).resolves.toMatchObject({ content: [{ text: UNCONFIRMED }] });
+    await vi.advanceTimersByTimeAsync(11_000);
+
+    await settled;
+  });
+
+  it("waits again when a workflow is stopped a second time", async () => {
+    const { workflowStops, setWorkflowStop } = loadWithWorkflowStop({ success: true, data: { settled: false } });
+    const first = await mock.executeTool("TaskStop", { task_id: WORKFLOW_ID });
+    expect(first.content[0].text).toBe(UNCONFIRMED);
+
+    setWorkflowStop({ success: true, data: { settled: true } });
+    const second = await mock.executeTool("TaskStop", { task_id: WORKFLOW_ID });
+    expect(second.content[0].text).toBe(STOPPED);
+    expect(workflowStops).toEqual([WORKFLOW_ID, WORKFLOW_ID]);
+  });
+
+  it("gives the usual error when pi-subagents refuses the workflow stop", async () => {
+    const { workflowStops, setWorkflowStop } = loadWithWorkflowStop({ success: false, error: "Workflow not found" });
+    await expect(mock.executeTool("TaskStop", { task_id: WORKFLOW_ID })).rejects.toThrow(NOT_RUNNING);
+    // The error alone is what TaskStop says without trying; the recorded ID shows it asked.
+    expect(workflowStops).toEqual([WORKFLOW_ID]);
+
+    setWorkflowStop({ success: false, error: "Workflow is not running" });
+    await expect(mock.executeTool("TaskStop", { task_id: WORKFLOW_ID })).rejects.toThrow(NOT_RUNNING);
+    expect(workflowStops).toEqual([WORKFLOW_ID, WORKFLOW_ID]);
+  });
+
+  it("picks up workflow-stop from a pi-subagents that loads later", async () => {
+    initExtension(mock.pi as any);
+    rpc = installSubagentsMock(mock.pi, {
+      features: ["workflow-stop"],
+      workflowStop: { success: true, data: { settled: true } },
+    });
+    const res = await mock.executeTool("TaskStop", { task_id: WORKFLOW_ID });
+
+    expect(res.content[0].text).toBe(STOPPED);
+    expect(rpc.workflowStops).toEqual([WORKFLOW_ID]);
+  });
+
+  it("tells the model TaskStop accepts a workflow run ID", () => {
+    initExtension(mock.pi as any);
+    expect(mock.tools.get("TaskStop").description).toContain("wf_");
+  });
+
+  it("gives the usual error without calling an older pi-subagents", async () => {
+    // Real timers: asking a pi-subagents that never answers would cost 10 s and time out here.
+    rpc = installSubagentsMock(mock.pi);
+    initExtension(mock.pi as any);
+
+    await expect(mock.executeTool("TaskStop", { task_id: WORKFLOW_ID })).rejects.toThrow(NOT_RUNNING);
+    expect(rpc.workflowStops).toEqual([]);
+  });
+
+  it("does not try a workflow stop for a task that is not running", async () => {
+    const { workflowStops } = loadWithWorkflowStop({ success: true, data: { settled: true } });
+    await mock.executeTool("TaskCreate", { subject: "Manual", description: "d" });
+
+    await expect(mock.executeTool("TaskStop", { task_id: "1" }))
+      .rejects.toThrow("No running background process for task 1");
+    expect(workflowStops).toEqual([]);
+  });
+
+  it("stops a TaskExecute task without a workflow stop", async () => {
+    const { stopped, workflowStops } = loadWithWorkflowStop({ success: true, data: { settled: true } });
+    await launchAgentTask(mock);
+    const res = await mock.executeTool("TaskStop", { task_id: "1" });
+
+    expect(res.content[0].text).toBe("Task #1 stopped");
+    expect(stopped).toEqual(["agent-1"]);
+    expect(workflowStops).toEqual([]);
+  });
+
+  it("stops a shell task without a workflow stop", async () => {
+    const { workflowStops } = loadWithWorkflowStop({ success: true, data: { settled: true } });
+    await mock.executeTool("TaskCreate", { subject: "Shell", description: "d" });
+    // No tool call can start a tracked process, so stand in for one that stops.
+    vi.spyOn(ProcessTracker.prototype, "stop").mockResolvedValue(true);
+    const res = await mock.executeTool("TaskStop", { task_id: "1" });
+
+    expect(res.content[0].text).toBe("Task #1 stopped successfully");
+    expect(workflowStops).toEqual([]);
   });
 });
