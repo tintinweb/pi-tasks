@@ -256,6 +256,16 @@ export default function (pi: ExtensionAPI) {
     return rpcCall<void>("subagents:rpc:stop", { agentId }, 10_000).then(() => true).catch(() => false);
   }
 
+  /** Stop a SubagentWorkflow run via pi.events RPC. Never rejects. `unconfirmed` means the
+   *  run may still have agents settling (or the call timed out); `refused` means
+   *  pi-subagents has no such run, or it is not running. */
+  function stopWorkflow(workflowId: string): Promise<"stopped" | "unconfirmed" | "refused"> {
+    return rpcCall<{ settled: boolean } | undefined>("subagents:rpc:workflow_stop", { workflowId }, 10_000).then(
+      d => d?.settled === true ? "stopped" : "unconfirmed",
+      (err: Error & { timeout?: boolean }) => err.timeout ? "unconfirmed" : "refused",
+    );
+  }
+
   /** Tell subagents its result has been handed to the model, which suppresses the
    *  completion notification it would otherwise deliver for the same result — the
    *  same consumption `get_subagent_result` performs when it returns one.
@@ -270,6 +280,8 @@ export default function (pi: ExtensionAPI) {
   // ── Subagent extension presence & version detection ──
   const PROTOCOL_VERSION = 2;
   let subagentsAvailable = false;
+  /** Optional features listed in the latest ping reply; older pi-subagents list none. */
+  let subagentsFeatures: string[] = [];
   let pendingWarning: string | undefined;
 
   /** Ping subagents and check protocol version. Works with any handler version. */
@@ -279,6 +291,8 @@ export default function (pi: ExtensionAPI) {
     const unsub = pi.events.on(`subagents:rpc:ping:reply:${requestId}`, (raw: unknown) => {
       unsub(); clearTimeout(timer);
       const remoteVersion = (raw as any)?.data?.version as number | undefined;
+      const features: unknown = (raw as any)?.data?.features;
+      subagentsFeatures = Array.isArray(features) ? features : [];
       if (remoteVersion === undefined) {
         pendingWarning =
           "@tintinweb/pi-subagents is outdated — please update for task execution support.";
@@ -1113,6 +1127,7 @@ Set up task dependencies:
     description: `
 - Stops a running background task by its ID
 - Takes a task_id parameter identifying the task to stop
+- Also accepts the ID of a running workflow (the \`wf_...\` Task ID from SubagentWorkflow), which stops the run and its agents
 - Returns a success or failure status
 - Use this tool when you need to terminate a long-running task`,
     parameters: Type.Object({
@@ -1151,6 +1166,17 @@ Set up task dependencies:
           return textResult(confirmed
             ? `Task #${resolvedId} stopped`
             : `Task #${resolvedId} stop requested — not confirmed; it will reconcile when the agent reports.`);
+        }
+        // Not a task or one of its agents — it may be a workflow run, which has no task to update.
+        if (!task && subagentsFeatures.includes("workflow-stop")) {
+          const outcome = await stopWorkflow(taskId);
+          if (outcome === "stopped") return textResult(`Workflow ${taskId} stopped`);
+          if (outcome === "unconfirmed") {
+            return textResult(
+              `Workflow ${taskId} stop requested — not confirmed; some of its agents may still be running. ` +
+              "Call TaskStop again to wait for them; if it finds nothing running, they have ended.",
+            );
+          }
         }
         throw new Error(`No running background process for task ${taskId}`);
       }

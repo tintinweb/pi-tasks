@@ -178,9 +178,11 @@ For a subagent task that has finished, the tool returns the agent's stored resul
 
 Stop a running background task process. Sends SIGTERM, waits 5 seconds, then SIGKILL. For subagent tasks, sends a stop RPC and reports whether the stop was confirmed (`Task #N stopped`) or not (`stop requested — not confirmed`); the task is marked `completed` either way, and a later lifecycle event from the agent still settles its real outcome.
 
+The `wf_...` ID of a running `SubagentWorkflow` run also works, with a pi-subagents that lists the `workflow-stop` feature. `Workflow <id> stopped` means the run and its agents have ended; `stop requested — not confirmed` means some of its agents may still be running. Calling `TaskStop` again waits for them again. The task list is not changed.
+
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `task_id` | string | Task ID or agent ID to stop |
+| `task_id` | string | Task ID, agent ID or workflow run ID to stop |
 
 ### `TaskExecute`
 
